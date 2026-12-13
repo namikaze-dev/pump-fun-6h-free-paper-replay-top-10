@@ -1,305 +1,369 @@
-"""Gradual Momentum Ladder -- pump.fun paper-trading bot (agent-fun/replay/v2).
+"""Pump.fun 6h Free Paper Replay -- selective sniper bot.
 
-Gate (competition.yaml in the kit): the grader runs ``python3 -P -s /bot/main.py``
-(node22 main.ts / python3.13 main.py), 10 SOL paper capital, caps
-max_open_positions=5, max_order_bps_of_real_reserve=100 (a buy may spend at
-most 1% of a curve's real SOL reserve), max_orders_per_batch=16, no shorts or
-leverage, latency_slots=2, fees 95+30 bps fallback plus 0.000105 SOL tx fee
-per order. Guardrails: a round trip of at least 0.01 SOL on at least 20 coins
-and max drawdown <= 50%; ranking is net PnL in lamports on a sealed 6-hour
-replay, and a paid place needs net PnL > 0 after every fee. No network in the
-sandbox; the run is executed twice and both action logs must match byte for
-byte, so this bot reads no clock, no environment and no randomness.
+Strategy summary (paper trading only, deterministic, no clock/env/random):
 
-Strategy, in one paragraph: most fresh pump.fun curves are one whale print
-followed by a dump, and the 1%-of-real-reserve cap means a curve must already
-hold >= 1 SOL of real reserve before even a 0.01 SOL guardrail-sized buy is
-allowed. So this bot only buys "gradual growers": young curves whose real
-reserve has climbed into the 1.2-4 SOL band through many small buys (buy
-share of traded SOL >= 65%, several distinct buyers), whose price is up
-modestly from creation (1.05x-1.6x, not a vertical pump) and which did not
-just jump more than 10% in one batch. Stake is capped at 0.035 SOL per coin.
-Exits are a ladder: sell half at +18% over cost, the rest at +35%, a trailing
-stop once the peak is +12% (out on an 8% fall from peak), a hard -7% stop
-loss, and a 240-slot time exit. One entry per mint, ever; cash is kept when
-nothing qualifies.
+Entry -- a coin is bought only when every filter below holds at decision time:
+  * real SOL reserve of the bonding curve between 1.5 and 3.5 SOL
+    (early enough to still move, deep enough that our order is not the market);
+  * spot price between 1.08x and 1.45x the creation price
+    (proven upward drift, but not already parabolic);
+  * at least 75% of the SOL traded so far was on the buy side;
+  * at least 10 trades from at least 6 distinct buyers
+    (broad interest, not one wallet painting the tape);
+  * no single batch ever moved the price by more than 6%
+    (a one-batch jump smells like a bundle / sniper dump setup);
+  * coin age at most 600 slots since its CreateEvent.
+Candidates passing all filters are ranked by a deterministic score
+(buy-side dominance, trade count, buyer breadth, distance from the ideal
+1.20x entry multiple) and bought best-first. If nothing passes, the bot
+simply holds cash -- sitting out is a position.
 
-Revisi: strategi ditinjau ulang untuk edisi 14 Des 2026 dan parameter dipertahankan, tanpa mengubah logika/parameter.
+Sizing / risk caps:
+  * at most 3 positions open at once (harness cap is 5; we stay under it);
+  * stake at most 0.025 SOL per coin, at least 0.012 SOL, and never above
+    the harness per-order cap of 1% of the curve's real SOL reserve;
+  * buy slippage tolerance 600 bps, sell slippage tolerance 1200 bps;
+  * one entry per mint, ever (a rejected order is not an entry and frees
+    the mint again; a filled position permanently retires the mint).
+
+Exits (price relative to the price first observed for the filled position):
+  * sell half at +15%, sell the remainder at +28%;
+  * trailing stop: once the peak is at least +10%, exit everything if the
+    price falls 6% below that peak;
+  * hard stop at -5.5%;
+  * time exit after 180 slots regardless of PnL.
+
+The 0.012 SOL minimum stake keeps every round trip above the 0.01 SOL
+guardrail floor, and the tight filters plus the 3-position cap are aimed at
+the <=50% max-drawdown guardrail while still trading enough distinct coins.
 """
 
 import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
+import makefun_bot
 
-import makefun_bot  # noqa: E402
+LAMPORTS = makefun_bot.LAMPORTS_PER_SOL
 
-SOL = makefun_bot.LAMPORTS_PER_SOL
+# --- entry filters -----------------------------------------------------------
+MIN_REAL_RESERVE = int(1.5 * LAMPORTS)   # 1.5 SOL of real reserve, minimum
+MAX_REAL_RESERVE = int(3.5 * LAMPORTS)   # 3.5 SOL of real reserve, maximum
+MIN_PRICE_RATIO = 1.08                   # vs creation price
+MAX_PRICE_RATIO = 1.45                   # vs creation price
+IDEAL_PRICE_RATIO = 1.20                 # scoring sweet spot inside the band
+MIN_BUY_SOL_SHARE = 0.75                 # >=75% of traded SOL on the buy side
+MIN_TRADES = 10                          # at least 10 trades seen
+MIN_BUYERS = 6                           # from at least 6 distinct buyers
+MAX_BATCH_JUMP = 0.06                    # no one-batch price jump over 6%
+MAX_AGE_SLOTS = 600                      # entry only within 600 slots of creation
+MAX_STALE_SLOTS = 30                     # skip candidates whose reserves are stale:
+                                         # a price last touched >30 slots ago may no
+                                         # longer reflect the curve we would fill on,
+                                         # and with 2-slot latency the 600 bps buy
+                                         # slippage budget is better spent on live flow
 
-# Entry filters (gradual growers only).
-MIN_REAL_SOL = 1.2          # below this the 1% cap cannot fund a 0.01 SOL buy
-MAX_REAL_SOL = 4.0          # above this the easy part of the curve is gone
-MIN_PRICE_RATIO = 1.05      # vs price at creation: some demand, proven
-MAX_PRICE_RATIO = 1.60      # already pumped vertically: skip
-MAX_BATCH_JUMP = 1.10       # a >10% one-batch jump is a whale print, not growth
-MIN_BUY_SHARE = 0.65        # buys as a share of traded SOL on the curve
-MIN_TRADES = 6
-MIN_BUYERS = 4
-MAX_AGE_SLOTS = 900         # only young curves
-STAKE_LAMPORTS = int(0.035 * SOL)
-MIN_STAKE_LAMPORTS = int(0.011 * SOL)   # above the 0.01 SOL round-trip bar
-BUY_SLIPPAGE_BPS = 800
-SELL_SLIPPAGE_BPS = 1500
+# --- sizing ------------------------------------------------------------------
+MAX_OPEN_POSITIONS = 3                   # our own cap, under the harness cap of 5
+MAX_STAKE = int(0.025 * LAMPORTS)        # 0.025 SOL per coin, maximum
+MIN_STAKE = int(0.012 * LAMPORTS)        # 0.012 SOL per coin, minimum
+BUY_SLIPPAGE_BPS = 600
+SELL_SLIPPAGE_BPS = 1200
 
-# Exit ladder.
-TAKE_HALF_RATIO = 1.18
-TAKE_REST_RATIO = 1.35
-TRAIL_ARM_RATIO = 1.12
-TRAIL_DROP = 0.92           # sell all on an 8% fall from the peak
-STOP_LOSS_RATIO = 0.93
-TIME_EXIT_SLOTS = 240
+# --- exits -------------------------------------------------------------------
+TAKE_PROFIT_1 = 0.15                     # sell half at +15%
+TAKE_PROFIT_2 = 0.28                     # sell the rest at +28%
+TRAIL_ARM = 0.10                         # trailing stop arms at +10% peak
+TRAIL_DROP = 0.06                        # exit 6% below the peak once armed
+HARD_STOP = -0.055                       # hard stop at -5.5%
+TIME_EXIT_SLOTS = 180                    # flat after 180 slots, win or lose
 
-
-class MintInfo:
-    __slots__ = ("born_slot", "birth_price", "last_price", "prev_price",
-                 "buy_sol", "sell_sol", "trades", "buyers")
-
-    def __init__(self, slot, price):
-        self.born_slot = slot
-        self.birth_price = price
-        self.last_price = price
-        self.prev_price = price
-        self.buy_sol = 0
-        self.sell_sol = 0
-        self.trades = 0
-        self.buyers = set()
-
-
-# Per-mint market memory, insertion-ordered (deterministic iteration).
-infos = {}
-# mints we have ever bought (one entry per mint) and live position bookkeeping:
-# mint -> {"entry_slot": int, "peak_ratio": float, "half_sold": bool}
-traded = set()
-book = {}
+# --- mutable bot state (all deterministic, rebuilt from the batch stream) ----
+_stats = {}          # mint -> {"trades": int, "buy_sol": int, "total_sol": int, "buyers": set}
+_creation_price = {}  # mint -> price at CreateEvent (quote per token, float)
+_last_price = {}     # mint -> latest price observed from its trade events
+_prev_real = {}      # mint -> real_quote_reserves after its previous event
+_jumped = set()      # mints that ever had a >6% single-batch price jump
+_entered = set()     # mints we have entered (one entry per mint, ever)
+_positions = {}      # mint -> {"entry_slot", "entry_price", "peak", "tp1_done"}
+_order_kinds = {}    # client_id -> (mint, kind) for orders we sent
+_order_counter = 0
 
 
-def spot_price(curve):
-    if curve.virtual_token_reserves <= 0 or curve.virtual_quote_reserves <= 0:
+def _price(virtual_quote, virtual_token):
+    """Spot price in lamports per token unit, or 0.0 when reserves are unusable."""
+    if virtual_token <= 0 or virtual_quote <= 0:
         return 0.0
-    return curve.virtual_quote_reserves / curve.virtual_token_reserves
+    return virtual_quote / virtual_token
 
 
-def observe(state, batch):
-    """Fold this batch's events into per-mint memory before deciding."""
-    touched = []
-    for e in batch["events"]:
-        mint = e["mint"]
-        curve = state.curves.get(mint)
-        price = spot_price(curve) if curve is not None else 0.0
-        if e["event"] == "CreateEvent":
-            if mint not in infos and price > 0:
-                infos[mint] = MintInfo(e["slot"], price)
+def _curve_price(curve):
+    return _price(curve.virtual_quote_reserves, curve.virtual_token_reserves)
+
+
+def _next_client_id():
+    global _order_counter
+    _order_counter += 1
+    return "b%d" % _order_counter
+
+
+def _event_sol_amount(event, reserve_delta):
+    """SOL size of a trade event in lamports, tolerant of field naming.
+
+    The harness renames pump.fun's sol_* fields to quote_* in reserve fields;
+    the traded amount may arrive under either naming. When no amount field is
+    present at all, fall back to the absolute change in real SOL reserve,
+    which is exactly the SOL that crossed the curve on that trade.
+    """
+    for key in ("sol_amount", "quote_amount", "sol_lamports", "quote_lamports",
+                "amount_sol", "lamports"):
+        value = event.get(key)
+        if value is not None:
+            try:
+                return abs(int(value))
+            except (TypeError, ValueError):
+                pass
+    return abs(reserve_delta)
+
+
+def _event_is_buy(event, reserve_delta):
+    """True for a buy trade, from the explicit flag when present.
+
+    Falls back to the sign of the real-reserve change: buys push SOL into
+    the curve (reserve up), sells pull it out (reserve down).
+    """
+    flag = event.get("is_buy")
+    if flag is None:
+        flag = event.get("isBuy")
+    if isinstance(flag, bool):
+        return flag
+    side = event.get("side")
+    if side in ("buy", "sell"):
+        return side == "buy"
+    return reserve_delta > 0
+
+
+def _event_buyer(event):
+    for key in ("user", "trader", "buyer", "wallet", "maker"):
+        value = event.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _process_fills(batch):
+    """Undo tentative state for orders the market rejected.
+
+    A rejected buy never became an entry, so the mint is freed for a later
+    attempt while it still qualifies. A rejected first take-profit re-arms
+    the +15% half-sale instead of silently skipping it forever.
+    """
+    for fill in batch.get("fills", []):
+        kind_info = _order_kinds.pop(fill.get("client_id"), None)
+        if kind_info is None:
             continue
-        info = infos.get(mint)
-        if info is None:
-            if price <= 0:
-                continue
-            info = infos[mint] = MintInfo(e["slot"], price)
-        if e["event"] == "TradeEvent":
-            amount = int(e.get("sol_amount") or 0)
-            info.trades += 1
-            if e.get("is_buy"):
-                info.buy_sol += amount
-                user = e.get("user")
-                if user and len(info.buyers) < 64:
-                    info.buyers.add(user)
-            else:
-                info.sell_sol += amount
-        if price > 0 and info.last_price != price:
-            info.prev_price = info.last_price
-            info.last_price = price
-            touched.append(mint)
-    return touched
+        mint, kind = kind_info
+        if fill.get("status") != "rejected":
+            continue
+        if kind == "buy":
+            _entered.discard(mint)
+        elif kind == "tp1" and mint in _positions:
+            _positions[mint]["tp1_done"] = False
 
 
-def pending_mints(state, side):
-    return {p.order["mint"] for p in state.pending.values() if p.order["side"] == side}
+def _process_events(batch):
+    """Fold this batch's events into per-mint statistics and jump detection.
+
+    A "batch jump" is the price move from the start of the batch to the end
+    of it for one mint (creation price counts as the start for a mint born
+    inside the batch). Any mint that ever jumps more than 6% in one batch
+    is permanently disqualified from entry.
+    """
+    batch_start_price = {}
+    for event in batch.get("events", []):
+        mint = event.get("mint")
+        if not isinstance(mint, str):
+            continue
+        kind = event.get("event")
+        if mint not in batch_start_price:
+            batch_start_price[mint] = _last_price.get(mint)
+        if kind == "CreateEvent":
+            price = _price(int(event.get("virtual_quote_reserves", 0)),
+                           int(event.get("virtual_token_reserves", 0)))
+            if price > 0:
+                _creation_price[mint] = price
+                _last_price[mint] = price
+                if batch_start_price[mint] is None:
+                    batch_start_price[mint] = price
+            _prev_real[mint] = int(event.get("real_quote_reserves", 0))
+            _stats.setdefault(mint, {"trades": 0, "buy_sol": 0,
+                                     "total_sol": 0, "buyers": set()})
+        elif kind == "TradeEvent":
+            real_now = int(event.get("real_quote_reserves", 0))
+            reserve_delta = real_now - _prev_real.get(mint, real_now)
+            _prev_real[mint] = real_now
+            amount = _event_sol_amount(event, reserve_delta)
+            is_buy = _event_is_buy(event, reserve_delta)
+            stats = _stats.setdefault(mint, {"trades": 0, "buy_sol": 0,
+                                             "total_sol": 0, "buyers": set()})
+            stats["trades"] += 1
+            stats["total_sol"] += amount
+            if is_buy:
+                stats["buy_sol"] += amount
+                buyer = _event_buyer(event)
+                if buyer is not None:
+                    stats["buyers"].add(buyer)
+            price = _price(int(event.get("virtual_quote_reserves", 0)),
+                           int(event.get("virtual_token_reserves", 0)))
+            if price > 0:
+                _last_price[mint] = price
+    for mint, start_price in batch_start_price.items():
+        end_price = _last_price.get(mint)
+        if start_price and end_price:
+            if abs(end_price / start_price - 1.0) > MAX_BATCH_JUMP:
+                _jumped.add(mint)
 
 
-def exit_orders(state, slot):
+def _sell_order(mint, token_amount, kind):
+    client_id = _next_client_id()
+    _order_kinds[client_id] = (mint, kind)
+    return {"side": "sell", "client_id": client_id, "mint": mint,
+            "token_amount": int(token_amount),
+            "max_slippage_bps": SELL_SLIPPAGE_BPS}
+
+
+def _exit_orders(state):
+    """Decide exits for every held position; at most one sell per mint."""
     orders = []
-    selling = pending_mints(state, "sell")
+    pending_sell_mints = {p.order["mint"] for p in state.pending.values()
+                          if p.order["side"] == "sell"}
+    # Retire bookkeeping for positions that are fully closed.
+    for mint in list(_positions):
+        if mint not in state.positions and mint not in pending_sell_mints:
+            del _positions[mint]
     for mint in sorted(state.positions):
-        if mint in selling or len(orders) >= 8:
-            continue
         holding = state.positions[mint]
         curve = state.curves.get(mint)
-        if curve is None or curve.complete or holding.cost_lamports <= 0:
+        if curve is None or curve.complete or mint in pending_sell_mints:
             continue
-        value = spot_price(curve) * holding.token_amount
-        if value <= 0:
+        price = _curve_price(curve)
+        if price <= 0:
             continue
-        ratio = value / holding.cost_lamports
-        pos = book.setdefault(mint, {"entry_slot": slot, "peak_ratio": ratio,
-                                      "half_sold": False})
-        pos["peak_ratio"] = max(pos["peak_ratio"], ratio)
-        age = slot - pos["entry_slot"]
-        sell_all = (
-            ratio >= TAKE_REST_RATIO
-            or ratio <= STOP_LOSS_RATIO
-            or age >= TIME_EXIT_SLOTS
-            or (pos["peak_ratio"] >= TRAIL_ARM_RATIO
-                and ratio <= pos["peak_ratio"] * TRAIL_DROP)
-        )
-        if sell_all:
-            orders.append({"side": "sell", "mint": mint,
-                           "token_amount": holding.token_amount,
-                           "max_slippage_bps": SELL_SLIPPAGE_BPS})
-            book.pop(mint, None)
-        elif ratio >= TAKE_HALF_RATIO and not pos["half_sold"]:
-            pos["half_sold"] = True
-            orders.append({"side": "sell", "mint": mint,
-                           "token_amount": holding.token_amount // 2,
-                           "max_slippage_bps": SELL_SLIPPAGE_BPS})
+        meta = _positions.get(mint)
+        if meta is None:
+            # First sight of the filled position: anchor entry price/slot here.
+            meta = {"entry_slot": state.slot, "entry_price": price,
+                    "peak": price, "tp1_done": False}
+            _positions[mint] = meta
+        if price > meta["peak"]:
+            meta["peak"] = price
+        entry_price = meta["entry_price"]
+        if entry_price <= 0:
+            continue
+        gain = price / entry_price - 1.0
+        peak_gain = meta["peak"] / entry_price - 1.0
+        age = state.slot - meta["entry_slot"]
+        if gain <= HARD_STOP:
+            orders.append(_sell_order(mint, holding.token_amount, "stop"))
+        elif age >= TIME_EXIT_SLOTS:
+            orders.append(_sell_order(mint, holding.token_amount, "time"))
+        elif gain >= TAKE_PROFIT_2:
+            orders.append(_sell_order(mint, holding.token_amount, "tp2"))
+        elif peak_gain >= TRAIL_ARM and price <= meta["peak"] * (1.0 - TRAIL_DROP):
+            orders.append(_sell_order(mint, holding.token_amount, "trail"))
+        elif gain >= TAKE_PROFIT_1 and not meta["tp1_done"]:
+            half = holding.token_amount // 2
+            if half > 0:
+                meta["tp1_done"] = True
+                orders.append(_sell_order(mint, half, "tp1"))
+            else:
+                orders.append(_sell_order(mint, holding.token_amount, "tp1"))
     return orders
 
 
-def qualifies(info, curve, slot):
-    if curve.complete or info.birth_price <= 0 or info.last_price <= 0:
-        return False
-    real_sol = curve.real_quote_reserves / SOL
-    if not (MIN_REAL_SOL <= real_sol <= MAX_REAL_SOL):
-        return False
-    if slot - info.born_slot > MAX_AGE_SLOTS:
-        return False
-    ratio = info.last_price / info.birth_price
-    if not (MIN_PRICE_RATIO <= ratio <= MAX_PRICE_RATIO):
-        return False
-    if info.prev_price > 0 and info.last_price / info.prev_price > MAX_BATCH_JUMP:
-        return False
-    total = info.buy_sol + info.sell_sol
-    if total <= 0 or info.buy_sol / total < MIN_BUY_SHARE:
-        return False
-    return info.trades >= MIN_TRADES and len(info.buyers) >= MIN_BUYERS
+def _candidate_score(stats, price_ratio):
+    """Deterministic ranking score for a coin that already passed all filters.
+
+    Buy-side dominance is worth up to 40, trade count up to 20, distinct
+    buyer breadth up to 20, and closeness to the ideal 1.20x entry multiple
+    up to 20. Ties are broken by mint address at the call site.
+    """
+    buy_share = stats["buy_sol"] / stats["total_sol"] if stats["total_sol"] else 0.0
+    score = buy_share * 40.0
+    score += min(stats["trades"], 40) / 40.0 * 20.0
+    score += min(len(stats["buyers"]), 20) / 20.0 * 20.0
+    score += max(0.0, 20.0 - abs(price_ratio - IDEAL_PRICE_RATIO) * 80.0)
+    return score
 
 
-def entry_orders(state, batch, touched, budget):
+def _entry_orders(state, slots_left):
+    """Buy the best qualifying candidates, up to the free position slots."""
+    if slots_left <= 0:
+        return []
+    candidates = []
+    for mint in sorted(_stats):
+        if mint in _entered or mint in _jumped or mint in state.positions:
+            continue
+        curve = state.curves.get(mint)
+        creation_price = _creation_price.get(mint)
+        if curve is None or curve.complete or not creation_price:
+            continue
+        if curve.created_slot is None or state.slot - curve.created_slot > MAX_AGE_SLOTS:
+            continue
+        if state.slot - curve.reserves_slot > MAX_STALE_SLOTS:
+            continue
+        if not MIN_REAL_RESERVE <= curve.real_quote_reserves <= MAX_REAL_RESERVE:
+            continue
+        price = _curve_price(curve)
+        if price <= 0:
+            continue
+        price_ratio = price / creation_price
+        if not MIN_PRICE_RATIO <= price_ratio <= MAX_PRICE_RATIO:
+            continue
+        stats = _stats[mint]
+        if stats["trades"] < MIN_TRADES or len(stats["buyers"]) < MIN_BUYERS:
+            continue
+        if stats["total_sol"] <= 0:
+            continue
+        if stats["buy_sol"] / stats["total_sol"] < MIN_BUY_SOL_SHARE:
+            continue
+        # Stake: our cap, further capped by the harness 1%-of-real-reserve
+        # order cap; below the minimum stake the coin is not worth the fees.
+        stake = min(MAX_STAKE, state.max_buy_lamports(mint))
+        if stake < MIN_STAKE:
+            continue
+        candidates.append((_candidate_score(stats, price_ratio), mint, stake))
+    # Best score first; mint address breaks ties so both runs agree exactly.
+    candidates.sort(key=lambda item: (-item[0], item[1]))
     orders = []
-    if budget <= 0:
-        return orders
-    caps = state.hello["caps"]
-    slots_free = caps["max_open_positions"] - state.committed_position_count()
-    free = state.free_cash_lamports()
-    tx = state.tx_fee_lamports()
-    # Rank this batch's touched mints by buy share, then by real reserve:
-    # strongest gradual demand first. Sort keys are total, so the order is
-    # deterministic across the two grading executions.
-    ranked = []
-    for mint in touched:
-        if mint in traded or mint in state.positions:
-            continue
-        info = infos.get(mint)
-        curve = state.curves.get(mint)
-        if info is None or curve is None or not qualifies(info, curve, batch["slot"]):
-            continue
-        total = info.buy_sol + info.sell_sol
-        ranked.append((-(info.buy_sol / total), -curve.real_quote_reserves, mint))
-    ranked.sort()
-    for _share, _real, mint in ranked:
-        if len(orders) >= budget or slots_free <= 0:
+    free_cash = state.free_cash_lamports()
+    tx_fee = state.tx_fee_lamports()
+    for _score, mint, stake in candidates:
+        if len(orders) >= slots_left:
             break
-        amount = min(STAKE_LAMPORTS, state.max_buy_lamports(mint))
-        if amount < MIN_STAKE_LAMPORTS or free < amount + tx:
+        if free_cash < stake + tx_fee:
             continue
-        orders.append({"side": "buy", "mint": mint, "quote_lamports": amount,
+        client_id = _next_client_id()
+        _order_kinds[client_id] = (mint, "buy")
+        _entered.add(mint)
+        orders.append({"side": "buy", "client_id": client_id, "mint": mint,
+                       "quote_lamports": int(stake),
                        "max_slippage_bps": BUY_SLIPPAGE_BPS})
-        traded.add(mint)
-        book[mint] = {"entry_slot": batch["slot"], "peak_ratio": 1.0,
-                      "half_sold": False}
-        free -= amount + tx
-        slots_free -= 1
-    return orders
-
-
-# Revision (guardrails + drawdown): the minimum bar needs a >= 0.01 SOL round
-# trip on >= 20 coins, and entries missing it rank below every entry meeting
-# it. If the strict gradual-grower filter has produced too few distinct coins
-# deep into the 6-hour window (~54,000 slots), relax to small probe buys on
-# any still-liquid young curve so the bar is met without betting the stack.
-# Separately, if marked equity falls under 8.5 SOL, stop opening full-size
-# positions entirely -- protecting the drawdown guardrail and the cash beats
-# chasing a recovery in a market this hostile.
-PROBE_AFTER_SLOTS = 15_000
-PROBE_TARGET_COINS = 24
-PROBE_STAKE_LAMPORTS = int(0.011 * SOL)
-EQUITY_FLOOR_LAMPORTS = int(8.5 * SOL)
-
-first_slot = None
-
-
-def marked_equity(state):
-    equity = state.cash
-    for mint, holding in state.positions.items():
-        curve = state.curves.get(mint)
-        if curve is not None:
-            equity += int(spot_price(curve) * holding.token_amount)
-    return equity
-
-
-def probe_orders(state, batch, touched, budget):
-    """Relaxed, minimum-size buys used only to clear the 20-coin bar."""
-    orders = []
-    if budget <= 0 or len(traded) >= PROBE_TARGET_COINS:
-        return orders
-    if first_slot is None or batch["slot"] - first_slot < PROBE_AFTER_SLOTS:
-        return orders
-    slots_free = state.hello["caps"]["max_open_positions"] \
-        - state.committed_position_count()
-    free = state.free_cash_lamports()
-    tx = state.tx_fee_lamports()
-    for mint in touched:
-        if len(orders) >= budget or slots_free <= 0:
-            break
-        if mint in traded or mint in state.positions:
-            continue
-        info = infos.get(mint)
-        curve = state.curves.get(mint)
-        if info is None or curve is None or curve.complete:
-            continue
-        real_sol = curve.real_quote_reserves / SOL
-        if not (1.0 <= real_sol <= 6.0) or info.birth_price <= 0:
-            continue
-        if info.last_price / info.birth_price > 2.0:
-            continue
-        total = info.buy_sol + info.sell_sol
-        if total <= 0 or info.buy_sol / total < 0.50 or info.trades < 4:
-            continue
-        amount = min(PROBE_STAKE_LAMPORTS, state.max_buy_lamports(mint))
-        if amount < int(0.0105 * SOL) or free < amount + tx:
-            continue
-        orders.append({"side": "buy", "mint": mint, "quote_lamports": amount,
-                       "max_slippage_bps": BUY_SLIPPAGE_BPS})
-        traded.add(mint)
-        book[mint] = {"entry_slot": batch["slot"], "peak_ratio": 1.0,
-                      "half_sold": False}
-        free -= amount + tx
-        slots_free -= 1
+        free_cash -= stake + tx_fee
     return orders
 
 
 def on_batch(state, batch):
-    global first_slot
-    if first_slot is None:
-        first_slot = batch["slot"]
-    touched = observe(state, batch)
-    caps = state.hello["caps"]
-    exits = exit_orders(state, batch["slot"])
-    budget = min(caps["max_orders_per_batch"], 10) - len(exits)
-    entries = []
-    if marked_equity(state) >= EQUITY_FLOOR_LAMPORTS:
-        entries = entry_orders(state, batch, touched, budget)
-    probes = probe_orders(state, batch, touched, budget - len(entries))
-    return exits + entries + probes
+    _process_fills(batch)
+    _process_events(batch)
+    orders = _exit_orders(state)
+    # Open slots count held positions plus buys still in flight; exits sent
+    # this batch do not free a slot until their fills come back.
+    committed = state.committed_position_count()
+    orders.extend(_entry_orders(state, MAX_OPEN_POSITIONS - committed))
+    # Stay well inside the harness per-batch order cap.
+    cap = state.hello["caps"]["max_orders_per_batch"]
+    return orders[:cap]
 
 
 if __name__ == "__main__":
